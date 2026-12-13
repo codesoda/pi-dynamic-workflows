@@ -79,7 +79,10 @@ const RENDERED_PROMPT_BUDGET_BYTES = 800;
 // own window is a same-window sibling whose child journal replays — only
 // post-await workflow() calls are sequential — increasing the measured
 // definition from 5,093 to 5,135 bytes (+42); the ceiling moves with it.
-const TOOL_DEFINITION_BUDGET_BYTES = 5_135;
+// File-backed scriptPath and argFiles allow large diffs to reach the tool without
+// model transcription. Their typed fields add 460 bytes to the definition;
+// the always-on gate and rendered prompt remain unchanged.
+const TOOL_DEFINITION_BUDGET_BYTES = 5_595;
 
 test("rendered workflow prompt contribution stays within its accepted size", async () => {
   await withRenderedWorkflow(async ({ systemPrompt, promptLines }) => {

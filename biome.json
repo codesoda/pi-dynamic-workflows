@@ -5,6 +5,7 @@
       "**",
       "!dist",
       "!node_modules",
+      "!graft/.cache",
       "!.pi",
       "!docs/workflow-context-surfaces.json",
       "!skills/workflow-authoring/examples/*.js"

@@ -181,6 +181,10 @@ const AGENT_OPTIONS: OptionShape = {
     option("thinking", '"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"', true, null, [
       "call-site value overrides agentType thinking; selected model suffix takes precedence; invalid values fail before dispatch",
     ]),
+    option("fast", 'boolean | "fast" | "off" | "ultrafast"', true, null, [
+      "call-site value overrides agentType frontmatter; requires an opted-in child middleware to affect provider requests",
+      "invalid values fail before dispatch; unsupported provider/model tiers are handled by the middleware",
+    ]),
     option("tier", "string", true, null, ["configured route name"], "model-routes"),
     option("isolation", '"worktree" | false', true),
     option("keepWorktree", "boolean", true, "true"),
@@ -488,12 +492,25 @@ const capabilities: readonly CapabilityDescriptor[] = [
     discovery: DiscoveryPlacement.WORKFLOW_AUTHORING_SKILL,
     constraints: ["new workflows should use log()"],
   }),
-  toolInput("script", "script?: string", ["required raw JavaScript workflow source unless `name` is given"]),
+  toolInput("script", "script?: string", [
+    "required raw JavaScript workflow source unless `scriptPath` or `name` is given",
+  ]),
+  toolInput("scriptPath", "scriptPath?: string", [
+    "local UTF-8 source file, mutually exclusive with script and name; read once before run and persisted for resume",
+    "relative paths resolve from the project cwd; regular files only, at most 1 MiB",
+  ]),
   toolInput("name", "name?: string", [
     "resolves a project/user saved workflow first, then one of the 5 built-in patterns",
     "mutually exclusive with resumeFromRunId",
   ]),
-  toolInput("args", "args?: unknown"),
+  toolInput("args", "args?: Record<string, unknown>", [
+    "on resume, any supplied args replace the persisted argument value; omitting args preserves it",
+  ]),
+  toolInput("argFiles", "argFiles?: Record<string, string>", [
+    "map argument names to UTF-8 local files, read once before launch and persisted as argument values for resume",
+    "on resume, a nonempty map contributes to the complete replacement args value, not a merge; empty argFiles with omitted args preserves persisted arguments",
+    "cannot supply the same argument inline; relative paths resolve from the project cwd; regular files only, at most 1 MiB each",
+  ]),
   toolInput("background", "background?: boolean = true", [
     "background workflows are headless; use background false when checkpoint must show foreground confirmation",
   ]),

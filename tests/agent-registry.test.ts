@@ -27,6 +27,8 @@ describe("parseAgentDefinition", () => {
       "description: Reviews code for vulnerabilities",
       "model: openai/gpt-4.1",
       "tools: [read, grep]",
+      "fast: true",
+      'custom_mode: "ultrafast"',
       "disallowedTools:",
       "  - write",
       "  - bash",
@@ -40,6 +42,7 @@ describe("parseAgentDefinition", () => {
     assert.equal(def.model, "openai/gpt-4.1");
     assert.deepEqual(def.tools, ["read", "grep"]);
     assert.deepEqual(def.disallowedTools, ["write", "bash"]);
+    assert.deepEqual(def.launchMetadata, { fast: true, custom_mode: "ultrafast" });
     assert.equal(def.prompt, "You are a security auditor. Be thorough.");
     assert.equal(def.source, "project");
   });
@@ -341,6 +344,7 @@ describe("agentDefinitionKey", () => {
     assert.notEqual(agentDefinitionKey(base), agentDefinitionKey({ ...base, model: "m2" }));
     assert.notEqual(agentDefinitionKey(base), agentDefinitionKey({ ...base, thinking: "max" }));
     assert.notEqual(agentDefinitionKey(base), agentDefinitionKey({ ...base, tools: ["read", "write"] }));
+    assert.notEqual(agentDefinitionKey(base), agentDefinitionKey({ ...base, launchMetadata: { fast: true } }));
   });
 
   it("changes when isolation changes", () => {
@@ -358,6 +362,7 @@ function capturingAgent() {
     tier?: string;
     toolNames?: string[];
     disallowedToolNames?: string[];
+    launchMetadata?: Record<string, unknown>;
     instructions?: string;
     cwd?: string;
     cwdExists?: boolean;
@@ -370,6 +375,7 @@ function capturingAgent() {
         tier: options.tier as string | undefined,
         toolNames: options.toolNames as string[] | undefined,
         disallowedToolNames: options.disallowedToolNames as string[] | undefined,
+        launchMetadata: options.launchMetadata as Record<string, unknown> | undefined,
         instructions: options.instructions as string | undefined,
         cwd: options.cwd as string | undefined,
         cwdExists: typeof options.cwd === "string" ? existsSync(options.cwd) : undefined,
@@ -389,6 +395,7 @@ const registry: AgentRegistry = new Map([
       model: "vendor/auditor-model",
       tools: ["read", "grep"],
       disallowedTools: ["write", "bash"],
+      launchMetadata: { fast: true, openai_mode: "ultrafast" },
       prompt: "You are a security auditor.",
       source: "project",
     } as AgentDefinition,
@@ -407,7 +414,35 @@ return r`;
     assert.equal(seen[0].model, "vendor/auditor-model", "agentType model is applied");
     assert.deepEqual(seen[0].toolNames, ["read", "grep"], "allowlist forwarded");
     assert.deepEqual(seen[0].disallowedToolNames, ["write", "bash"], "denylist forwarded");
+    assert.deepEqual(seen[0].launchMetadata, { fast: true, openai_mode: "ultrafast" }, "opaque metadata forwarded");
     assert.ok(seen[0].instructions?.includes("You are a security auditor."), "body prompt injected");
+  });
+
+  it("call-site fast overrides the agentType launch preference without dropping other metadata", async () => {
+    const { seen, runner } = capturingAgent();
+    await runWorkflow(
+      `export const meta = { name: 'fast', description: 'per-call Fast' }
+await agent('normal', { agentType: 'security-auditor', fast: false })
+await agent('fast', { fast: true })
+return {}`,
+      { agent: runner, persistLogs: false, agentRegistry: registry },
+    );
+    assert.deepEqual(seen[0]?.launchMetadata, { fast: false, openai_mode: "ultrafast" });
+    assert.deepEqual(seen[1]?.launchMetadata, { fast: true });
+  });
+
+  it("rejects an invalid Fast preference before reserving a child", async () => {
+    const { seen, runner } = capturingAgent();
+    await assert.rejects(
+      runWorkflow(
+        `export const meta = { name: 'badfast', description: 'invalid Fast' }
+await agent('audit', { fast: 'turbo' })
+return {}`,
+        { agent: runner, persistLogs: false },
+      ),
+      /agent fast must be/,
+    );
+    assert.equal(seen.length, 0);
   });
 
   it("explicit opts.model beats the agentType model", async () => {
@@ -634,6 +669,61 @@ return r`;
     });
     assert.equal(second.seen.length, 1, "edited definition busts the cache and re-runs live");
     assert.equal(second.seen[0].model, "vendor/changed-model");
+  });
+
+  it("changing a per-call Fast preference invalidates the resume cache", async () => {
+    const journal: import("../src/workflow.js").JournalEntry[] = [];
+    const script = `export const meta = { name: 'fast', description: 'resume Fast' }
+await agent('audit', { fast: args.fast })
+return {}`;
+    await runWorkflow(script, {
+      args: { fast: true },
+      agent: capturingAgent().runner,
+      persistLogs: false,
+      runId: "fast-option-resume",
+      onAgentJournal: (entry) => journal.push(entry),
+    });
+    const second = capturingAgent();
+    await runWorkflow(script, {
+      args: { fast: false },
+      agent: second.runner,
+      persistLogs: false,
+      runId: "fast-option-resume",
+      resumeJournal: new Map(journal.map((entry) => [`${entry.runId}:${entry.index}`, entry])),
+    });
+    assert.deepEqual(second.seen[0]?.launchMetadata, { fast: false });
+  });
+
+  it("editing opaque launch metadata invalidates the resume cache", async () => {
+    const journal: import("../src/workflow.js").JournalEntry[] = [];
+    const first = capturingAgent();
+    const script = `export const meta = { name: 'at', description: 'agentType metadata' }
+await agent('audit', { agentType: 'security-auditor' })
+return {}`;
+    await runWorkflow(script, {
+      agent: first.runner,
+      persistLogs: false,
+      runId: "agenttype-metadata-edit-run",
+      agentRegistry: registry,
+      onAgentJournal: (e) => journal.push(e),
+    });
+
+    const definition = registry.get("security-auditor");
+    assert.ok(definition);
+    const editedRegistry: AgentRegistry = new Map([
+      ["security-auditor", { ...definition, launchMetadata: { fast: "ultrafast" } }],
+    ]);
+    const second = capturingAgent();
+    await runWorkflow(script, {
+      agent: second.runner,
+      persistLogs: false,
+      runId: "agenttype-metadata-edit-run",
+      agentRegistry: editedRegistry,
+      resumeJournal: new Map(journal.map((e) => [`${e.runId}:${e.index}`, e])),
+    });
+
+    assert.equal(second.seen.length, 1, "changed metadata causes a live rerun");
+    assert.deepEqual(second.seen[0].launchMetadata, { fast: "ultrafast" });
   });
 
   it("resume cache HITS when the definition is unchanged", async () => {

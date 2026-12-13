@@ -91,7 +91,7 @@ The installed extension generates this compact index from its executable capabil
 <!-- BEGIN GENERATED SUPPORTED WORKFLOW CAPABILITIES -->
 | Name | Classification | Signature | Options and defaults |
 | --- | --- | --- | --- |
-| agent | runtime-global | `agent(prompt, options?) => Promise<string \| structured value \| null>` | `label`: string (optional; default: derived from phase and call count)<br>`phase`: string (optional; default: current phase)<br>`schema`: plain JSON Schema (optional)<br>`model`: string (optional)<br>`thinking`: "off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" (optional)<br>`tier`: string (optional)<br>`isolation`: "worktree" \| false (optional)<br>`keepWorktree`: boolean (optional; default: true)<br>`cwd`: string (optional)<br>`thread`: string (optional)<br>`agentType`: string (optional)<br>`timeoutMs`: number \| null (optional; default: run timeout, finite ms in [1, 2^31-1]; null disables)<br>`retries`: number (optional; default: run retry count) |
+| agent | runtime-global | `agent(prompt, options?) => Promise<string \| structured value \| null>` | `label`: string (optional; default: derived from phase and call count)<br>`phase`: string (optional; default: current phase)<br>`schema`: plain JSON Schema (optional)<br>`model`: string (optional)<br>`thinking`: "off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" (optional)<br>`fast`: boolean \| "fast" \| "off" \| "ultrafast" (optional)<br>`tier`: string (optional)<br>`isolation`: "worktree" \| false (optional)<br>`keepWorktree`: boolean (optional; default: true)<br>`cwd`: string (optional)<br>`thread`: string (optional)<br>`agentType`: string (optional)<br>`timeoutMs`: number \| null (optional; default: run timeout, finite ms in [1, 2^31-1]; null disables)<br>`retries`: number (optional; default: run retry count) |
 | parallel | runtime-global | `parallel(thunks) => Promise<Array<unknown \| null>>` | — |
 | pipeline | runtime-global | `pipeline(items, ...stages) => Promise<Array<unknown \| null>>` | — |
 | workflow | runtime-global | `workflow(savedName, childArgs?) => Promise<unknown>` | — |
@@ -109,8 +109,10 @@ The installed extension generates this compact index from its executable capabil
 | process | runtime-global | `process: { cwd(): string }` | — |
 | budget | runtime-global | `budget: { total, spent(), remaining() }` | — |
 | script | workflow-tool-input | `script?: string` | — |
+| scriptPath | workflow-tool-input | `scriptPath?: string` | — |
 | name | workflow-tool-input | `name?: string` | — |
-| args | workflow-tool-input | `args?: unknown` | — |
+| args | workflow-tool-input | `args?: Record<string, unknown>` | — |
+| argFiles | workflow-tool-input | `argFiles?: Record<string, string>` | — |
 | background | workflow-tool-input | `background?: boolean = true` | — |
 | maxAgents | workflow-tool-input | `maxAgents?: number = 1000` | — |
 | concurrency | workflow-tool-input | `concurrency?: number` | — |
@@ -154,6 +156,18 @@ is equivalent to `/deep-research "..."`. A saved workflow always wins over a bui
 
 Pi's built-in slash-command names (such as `model`, `compact`, `trust`, and the interactive-only `debug`) and names already provided by another extension are reserved; save and rename report a conflict before changing the saved workflow library.
 
+For large local inputs, pass paths to the `workflow` tool instead of copying file contents into a tool call:
+
+```json
+{
+  "scriptPath": "/absolute/path/to/review.js",
+  "args": { "diffSource": "PR #16" },
+  "argFiles": { "diff": "/absolute/path/to/pr16-segment.diff" }
+}
+```
+
+`scriptPath` replaces inline `script` (or `name`). `argFiles` reads each UTF-8 file into the named argument before launch; do not also set that key in `args`. Paths relative to the project cwd also work. Files must be regular files of at most 1 MiB each. The run stores the contents, so later edits to those paths do not change a running or resumed run. The workflow script still reads `args.diff` normally. On resume, omitted `args` with empty `argFiles` preserves the saved arguments; any supplied `args` or non-empty `argFiles` replaces the saved argument value rather than merging with it.
+
 ## Commands and run control
 
 Pi can manage background runs directly with the `workflow_control` tool instead of asking you to type a command. It supports `list`, `status`, `pause`, `resume`, and `stop`; run-specific actions use the canonical run ID returned when the workflow starts. Status output includes the run state, current phase, agent counts, active labels, and recorded token total.
@@ -195,11 +209,25 @@ Agent details use a compact summary by default: completed agents show their fina
 | `tier` | `small`, `medium`, or `big` model routing |
 | `model` | Exact `provider/modelId` or `provider/modelId:thinking`; overrides `tier` |
 | `agentType` | Named role, tool, and model definition |
+| `fast` | `true`, `false`, `"fast"`, `"off"`, or `"ultrafast"`; per-child preference for an opted-in provider middleware, overriding agentType frontmatter |
 | `isolation` | `"worktree"` for conflict-free parallel edits; `false` opts out of an agentType default |
 | `keepWorktree` | Default `true` (kept for merge). `false` deletes after the call (test runs) |
 | `schema` | JSON Schema for a validated structured result |
 | `label` / `phase` | Display label and phase override |
 | `timeoutMs` / `retries` | Optional per-agent timeout and recoverable-failure retries |
+
+Named agent definitions in `.pi/agents/<name>.md` bind role, model, and tools through `agentType`. Other top-level frontmatter fields pass through unchanged as opaque child launch metadata; the reserved `mcp`, `skills`, and `background` fields remain ignored. The child session stores metadata in the `pi:agent-launch-context` custom entry (`version: 1`, `agentType`, and `metadata`) before extensions bind. Extensions can read the entry during `session_start`; custom entries do not enter the model prompt. For example, `fast: true` or `openai_mode: "ultrafast"` can be forwarded without the workflow runtime interpreting those values. `agent(prompt, { fast: true })` works without an agentType and takes precedence over frontmatter `fast`; `fast: false` opts that child out. A continuing `thread` resets its prior Fast preference when the next call omits one. This preference is stored in the child's session before extension `session_start` and never changes the parent session or model.
+
+To use [pi-fast-mode](https://github.com/codesoda/pi-fast-mode), install the extension and include `"pi-fast-mode"` in `providerMiddlewareExtensions` (preserving any existing auth-adapter entries). Fast is off by default. For example:
+
+```js
+const results = await parallel([
+  () => agent("Review changed callers", { model: "anthropic/claude-opus-5-5", fast: true, label: "callers" }),
+  () => agent("Check guidance", { model: "anthropic/claude-haiku-5-5", fast: false, label: "guidance" }),
+])
+```
+
+The middleware decides eligibility and adds provider request fields; Dynamic Workflows does not guarantee the provider accepts the tier. Unsupported models do not gain Fast by setting this flag. `"ultrafast"` is strictly subject to the middleware's endpoint/auth restrictions and does not silently degrade to ordinary Fast. No Fast extension loads in a child unless explicitly allowlisted.
 
 Host setting / SDK option (not an `agent()` call option): `providerMiddlewareExtensions: string[]` opts child sessions into trusted file extensions or supported Pi builtin extensions; default `[]`.
 Builtin entries use `builtin:<name>`; currently only `builtin:codemode` is supported.
@@ -370,7 +398,7 @@ A call interrupted before it could journal (a pause mid-`parallel()`, a usage-li
 
 - **Keyword triggering now _authorizes_ the workflow tool instead of _forcing_ it.** In 2.x, typing the trigger word (default `workflow`) rewrote your message into a directive that forced a background workflow. In 3.0 it _arms_ the tool and the model decides: a real, decomposable request is fanned out across agents, but a message that only mentions workflows — a question, a filename, a passing reference — is answered normally. Nothing to configure. If you relied on the word always kicking off a run, use `/workflows run <prompt>` for the explicit path. Keyword triggering stays on by default; `/workflows-trigger off` disables it and `/workflows-trigger set <word>` changes the word.
 
-Everything else is additive or a fix: the `workflow_control` tool (list/status/pause/resume/stop), edited-script resume, auto-resume on provider usage limits, and persistence/perf hardening. Requires pi ≥ 0.80.8.
+Everything else is additive or a fix: the `workflow_control` tool (list/status/pause/resume/stop), edited-script resume, auto-resume on provider usage limits, and persistence/perf hardening. The current package requires `pi-coding-agent` and `pi-tui` ≥ 1.5.0; this is not a 3.0-specific upgrade requirement.
 
 Library API note: the unused `createSharedStoreTools` export was removed — use `createAgentStoreTools`.
 

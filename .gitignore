@@ -13,3 +13,6 @@ scripts/verify-npm-install.sh
 __pycache__/
 .context/
 .auto/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

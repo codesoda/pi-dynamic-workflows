@@ -27,6 +27,7 @@ import { resolveBuiltinWebFallbacks } from "./web-tools.js";
 
 export type { AgentUsage } from "./agent-usage.js";
 
+import { type AgentLaunchMetadata, appendAgentLaunchContext } from "./agent-launch-context.js";
 import { applyToolPolicy } from "./agent-registry.js";
 import { classifyProviderLimit, WorkflowError, WorkflowErrorCode } from "./errors.js";
 import {
@@ -569,7 +570,7 @@ export function usageFromStats(stats: {
   };
 }
 
-function estimateStreamingAssistantUsage(event: AgentSessionEvent): AgentUsage | undefined {
+export function estimateStreamingAssistantUsage(event: AgentSessionEvent): AgentUsage | undefined {
   if (event.type !== "message_update" && event.type !== "message_end") {
     return undefined;
   }
@@ -592,12 +593,22 @@ function estimateStreamingAssistantUsage(event: AgentSessionEvent): AgentUsage |
 
   let streamedCharacters = 0;
   for (const content of event.message.content) {
-    if (content.type === "text") {
+    if (content.type === "text" && typeof content.text === "string") {
       streamedCharacters += content.text.length;
-    } else if (content.type === "thinking") {
+    } else if (content.type === "thinking" && typeof content.thinking === "string") {
       streamedCharacters += content.thinking.length;
     } else if (content.type === "toolCall") {
-      streamedCharacters += JSON.stringify(content.arguments).length;
+      // Tool-call arguments arrive incrementally and may be undefined before the
+      // first argument delta. JSON.stringify(undefined) also returns undefined.
+      let serializedArguments: string | undefined;
+      try {
+        serializedArguments = JSON.stringify(content.arguments);
+      } catch {
+        continue;
+      }
+      if (typeof serializedArguments === "string") {
+        streamedCharacters += serializedArguments.length;
+      }
     }
   }
   if (streamedCharacters === 0) {
@@ -773,6 +784,10 @@ export interface AgentRunOptions<TSchemaDef extends TSchema | undefined = undefi
   modelRegistry?: ModelRegistry;
   /** Re-enter a named conversation retained by this WorkflowAgent instance. */
   thread?: string;
+  /** Canonical named-agent type for the generic child launch-context entry. */
+  agentType?: string;
+  /** Opaque frontmatter metadata forwarded to extensions in the child session. */
+  launchMetadata?: AgentLaunchMetadata;
 }
 
 export type AgentRunResult<TSchemaDef extends TSchema | undefined> = TSchemaDef extends TSchema
@@ -1393,6 +1408,12 @@ export class WorkflowAgent {
       sessionFile: effectiveSessionManager.isPersisted() ? effectiveSessionManager.getSessionFile() : undefined,
     });
     const threadLeaf = options.thread ? sessionManager.getLeafId() : null;
+    appendAgentLaunchContext(
+      effectiveSessionManager,
+      options.agentType ?? "workflow-agent",
+      options.launchMetadata,
+      Boolean((options.thread && threadLeaf) || (!options.thread && this.sessionOptions.sessionManager)),
+    );
     // Host split: pi >= 0.80.8 createAgentSession takes modelRuntime, not a
     // registry — hand over the registry's backing runtime so subagents share
     // the host catalog and auth. omp's fork is auth-storage-backed (registry
@@ -1445,9 +1466,9 @@ export class WorkflowAgent {
         // The computed AgentRegistry id must win over any injected
         // sessionOptions value: a stable embedder-supplied agentId would
         // collide across runs in the process-global registry. `agentId` is
-        // omp-fork-only (absent from upstream 0.83 types this package builds
-        // against); spread-cast keeps the runtime value while satisfying the
-        // upstream CreateAgentSessionOptions type.
+        // omp-fork-only (not declared by the stock Pi
+        // CreateAgentSessionOptions type); spread-cast keeps the runtime
+        // value while satisfying that public type.
         ...{ agentId: this.agentIdFor(options, runCwd) },
         // Named threads must retain their own manager even when an embedder
         // supplied a default manager for ordinary one-shot calls — the

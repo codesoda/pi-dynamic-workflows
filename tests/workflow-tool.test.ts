@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -224,6 +224,10 @@ test("createWorkflowTool invalid args throws descriptive error", () => {
   if (tool.prepareArguments) {
     const prepare = tool.prepareArguments as (args: unknown) => unknown;
     assert.throws(() => prepare({ script: 123 }), /script.*string/);
+    assert.throws(() => prepare({ scriptPath: "" }), /scriptPath.*nonempty/);
+    assert.throws(() => prepare({ scriptPath: "a.js", script: "a" }), /scriptPath.*combined/);
+    assert.throws(() => prepare({ scriptPath: "a.js", name: "b" }), /scriptPath.*combined/);
+    assert.throws(() => prepare({ scriptPath: "a.js", argFiles: [] }), /argFiles.*object/);
     assert.throws(() => prepare("not-an-object"), /object argument/);
     assert.throws(() => prepare({}), /script.*name/i, "neither `script` nor `name` should throw clearly");
     // A malformed `script` alongside `name` must not be silently coerced away
@@ -339,6 +343,96 @@ function withToolTempCwd(fn: (cwd: string) => Promise<void>) {
     }
   };
 }
+
+test("workflowToolSchema exposes file-backed inputs as typed, optional properties", () => {
+  const schema = createWorkflowTool().parameters as { properties: Record<string, any>; required?: string[] };
+  assert.equal(schema.properties.scriptPath.type, "string");
+  assert.equal(schema.properties.argFiles.type, "object");
+  assert.equal(schema.properties.argFiles.additionalProperties.type, "string");
+  assert.ok(!(schema.required ?? []).includes("scriptPath"));
+  assert.ok(!(schema.required ?? []).includes("argFiles"));
+});
+
+test(
+  "workflow tool: file-backed script and diff are read exactly once and persisted by value",
+  withToolTempCwd(async (cwd) => {
+    const scriptPath = join(cwd, "review.js");
+    const diffPath = join(cwd, "review.diff");
+    const diff = "diff --git a/a b/a\n+é\n";
+    writeFileSync(
+      scriptPath,
+      `export const meta = { name: 'file_review', description: 'file input' }\nconst value = await agent(args.diff, { label: 'read-diff' })\nreturn { value, diff: args.diff, source: args.source }\n`,
+    );
+    writeFileSync(diffPath, diff);
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          return prompt;
+        },
+      },
+    });
+    const tool = createWorkflowTool({ cwd, manager });
+    const result = await tool.execute(
+      "file-input",
+      { scriptPath: "review.js", args: { source: "PR" }, argFiles: { diff: "review.diff" }, background: false },
+      undefined,
+      undefined,
+      undefined,
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify((result.details as { result: unknown }).result)), {
+      value: diff,
+      diff,
+      source: "PR",
+    });
+    const runId = (result.details as { runId: string }).runId;
+    writeFileSync(diffPath, "changed after launch");
+    writeFileSync(scriptPath, "changed after launch");
+    const persisted = manager.getPersistence().load(runId);
+    assert.equal((persisted?.args as { diff?: string })?.diff, diff);
+    assert.match(persisted?.script ?? "", /file_review/);
+  }),
+);
+
+test(
+  "workflow tool: invalid file inputs fail before starting any run",
+  withToolTempCwd(async (cwd) => {
+    const scriptPath = join(cwd, "review.js");
+    writeFileSync(scriptPath, resumeToolScript);
+    const manager = new WorkflowManager({ cwd, agent: toolFakeAgent() });
+    const tool = createWorkflowTool({ cwd, manager });
+    const execute = (params: Record<string, unknown>) =>
+      tool.execute("bad-input", params, undefined, undefined, undefined);
+    await assert.rejects(() => execute({ scriptPath: "missing.js" }), /scriptPath.*could not read/);
+    await assert.rejects(
+      () => execute({ scriptPath: "review.js", script: "ignored" }),
+      /scriptPath.*cannot be combined/,
+      "execute() must enforce source exclusivity even when prepareArguments is bypassed",
+    );
+    await assert.rejects(
+      () => execute({ scriptPath: "review.js", name: "deep-research" }),
+      /scriptPath.*cannot be combined/,
+    );
+    await assert.rejects(() => execute({ scriptPath, args: "not-an-object" }), /args.*JSON object/);
+    await assert.rejects(
+      () => execute({ scriptPath, args: ["not-an-object"], argFiles: { diff: "missing.diff" } }),
+      /args.*JSON object/,
+    );
+    await assert.rejects(
+      () => execute({ scriptPath, argFiles: { diff: "missing.diff" } }),
+      /argFiles.diff.*could not read/,
+    );
+    await assert.rejects(
+      () => execute({ scriptPath, args: { diff: "inline" }, argFiles: { diff: "missing.diff" } }),
+      /cannot be both inline and file-backed/,
+    );
+    writeFileSync(join(cwd, "invalid.diff"), Buffer.from([0xff]));
+    await assert.rejects(() => execute({ scriptPath, argFiles: { diff: "invalid.diff" } }), /UTF-8|encoded data/i);
+    writeFileSync(join(cwd, "huge.diff"), "x".repeat(1024 * 1024 + 1));
+    await assert.rejects(() => execute({ scriptPath, argFiles: { diff: "huge.diff" } }), /1 MiB limit/);
+    assert.equal(manager.listRuns().length, 0);
+  }),
+);
 
 test("workflowToolSchema exposes resumeFromRunId, script, and name as optional at the schema level", () => {
   const tool = createWorkflowTool();
@@ -702,6 +796,80 @@ return { a, b }`;
     assert.ok(during.includes("SECOND-EDITED"), "edited agent 2 re-runs live");
     // No extra run created — resume reuses the same id.
     assert.equal(manager.listRuns().length, 1, "resume does not create a second run");
+  }),
+);
+
+test(
+  "workflow tool: empty argFiles preserves saved resume args and nonempty argFiles replaces them",
+  withToolTempCwd(async (cwd) => {
+    let failNextSecond = true;
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(prompt: string) {
+          if (prompt.startsWith("second:") && failNextSecond) {
+            failNextSecond = false;
+            throw new WorkflowError("usage limit", WorkflowErrorCode.PROVIDER_USAGE_LIMIT, {
+              recoverable: false,
+              resetHint: "soon",
+            });
+          }
+          return `ran:${prompt}`;
+        },
+      },
+    });
+    manager.on("paused", () => {});
+    manager.on("error", () => {});
+    const tool = createWorkflowTool({ cwd, manager });
+    const script = `export const meta = { name: 'resume_args', description: 'argument replacement' }
+const first = await agent(\`first:\${args.saved}\`, { label: 'first' })
+const second = await agent(\`second:\${args.saved}\`, { label: 'second' })
+return { saved: args.saved, retained: args.retained, replacement: args.replacement, first, second }`;
+    const pauseRun = async (args: Record<string, unknown>) => {
+      failNextSecond = true;
+      const { runId, promise } = manager.startInBackground(script, args);
+      await promise.catch(() => {});
+      assert.equal(manager.getRun(runId)?.status, "paused");
+      return runId;
+    };
+
+    const preservedRunId = await pauseRun({ saved: "persisted", retained: "also-persisted" });
+    failNextSecond = false;
+    await tool.execute(
+      "resume-empty-arg-files",
+      { script, resumeFromRunId: preservedRunId, argFiles: {} },
+      undefined,
+      undefined,
+      undefined,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual(JSON.parse(JSON.stringify(manager.getRun(preservedRunId)?.result?.result)), {
+      saved: "persisted",
+      retained: "also-persisted",
+      first: "ran:first:persisted",
+      second: "ran:second:persisted",
+    });
+
+    const replacedRunId = await pauseRun({ saved: "old", retained: "old-too" });
+    writeFileSync(join(cwd, "replacement.txt"), "from-file");
+    failNextSecond = false;
+    await tool.execute(
+      "resume-file-args",
+      {
+        script,
+        resumeFromRunId: replacedRunId,
+        argFiles: { replacement: "replacement.txt" },
+      },
+      undefined,
+      undefined,
+      undefined,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual(JSON.parse(JSON.stringify(manager.getRun(replacedRunId)?.result?.result)), {
+      replacement: "from-file",
+      first: "ran:first:undefined",
+      second: "ran:second:undefined",
+    });
   }),
 );
 

@@ -27,6 +27,7 @@ import {
   usageFromStats,
   WorkflowAgent,
 } from "../src/agent.js";
+import { PI_AGENT_LAUNCH_CONTEXT_ENTRY_TYPE } from "../src/agent-launch-context.js";
 import { WorkflowError, WorkflowErrorCode } from "../src/errors.js";
 import { resolveModelSpecWithThinking } from "../src/model-spec.js";
 import {
@@ -217,7 +218,7 @@ test("onSessionCreated reports the effective manager before prompting and preser
       const identities: Array<{ sessionId: string; sessionFile?: string }> = [];
       let prompts = 0;
       core.setResponses(
-        [1, 2, 3].map(() => () => {
+        [1, 2, 3, 4].map(() => () => {
           prompts++;
           assert.equal(identities.length, prompts, "identity must arrive before each provider request");
           return fauxAssistantMessage("identity captured", { stopReason: "stop" });
@@ -228,21 +229,30 @@ test("onSessionCreated reports the effective manager before prompting and preser
         cwd: worktree,
         onSessionCreated: (identity: { sessionId: string; sessionFile?: string }) => identities.push(identity),
       };
-      await agent.run("one shot", options);
+      await agent.run("one shot", { ...options, launchMetadata: { fast: true } });
       assert.deepEqual(identities[0], { sessionId: injected.getSessionId(), sessionFile: undefined });
       assert.ok(injected.getEntries().length > 0, "the reported injected manager must be the one prompted");
+      await agent.run("second one shot", options);
+      const launchContexts = injected
+        .getBranch()
+        .filter((entry) => entry.type === "custom" && entry.customType === PI_AGENT_LAUNCH_CONTEXT_ENTRY_TYPE);
+      assert.deepEqual(
+        launchContexts.at(-1)?.data,
+        { version: 1, agentType: "workflow-agent", metadata: {} },
+        "a reused injected manager must not carry launch metadata into the next run",
+      );
 
       await agent.run("first threaded turn", { ...options, thread: "worker" });
       await agent.run("second threaded turn", { ...options, thread: "worker" });
-      assert.deepEqual(identities[2], identities[1], "thread turns must report one stable identity");
-      assert.notEqual(identities[1].sessionId, injected.getSessionId());
+      assert.deepEqual(identities[3], identities[2], "thread turns must report one stable identity");
+      assert.notEqual(identities[2].sessionId, injected.getSessionId());
       const threadManager = (agent as unknown as WorkflowAgentPrivates).createSessionManager("worker", worktree);
-      assert.equal(identities[1].sessionId, threadManager.getSessionId());
-      assert.equal(identities[1].sessionFile, threadManager.getSessionFile());
+      assert.equal(identities[2].sessionId, threadManager.getSessionId());
+      assert.equal(identities[2].sessionFile, threadManager.getSessionFile());
       assert.equal(threadManager.getCwd(), cwd, "persistence stays grouped by the project, not worktree");
       assert.equal(threadManager.getHeader()?.parentSession, parentSessionFile);
       await assert.rejects(agent.run("wrong cwd", { ...options, thread: "worker", cwd }), /cannot change cwd/);
-      assert.equal(identities.length, 3, "a rejected cwd must not announce a new child session");
+      assert.equal(identities.length, 4, "a rejected cwd must not announce a new child session");
     });
   } finally {
     rmSync(home, { recursive: true, force: true });

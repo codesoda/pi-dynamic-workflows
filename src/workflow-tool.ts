@@ -1,3 +1,5 @@
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
@@ -26,8 +28,8 @@ export const WORKFLOW_GATE_GUIDELINE =
   "The `workflow` tool runs multi-agent orchestration — it fans decomposable work out across subagents, and fits tasks shaped like: repo-wide inspection, independent parallel research/checks, multi-perspective review, or fan-out/fan-in synthesis. ONLY call it when the user explicitly opts in — via the workflow trigger word, `/workflows run`, or their own words (e.g. 'run a workflow', 'fan this out', '并行审一遍'). For any other task — even one that would clearly benefit — do not call it; you may briefly offer it (with a rough cost) as an option instead.";
 
 /**
- * What a codemode script receives when it calls the workflow tool (see the
- * outputSchema spread below): started/resumed runs deliver their result back
+ * What a codemode script receives when it calls the workflow tool, as declared
+ * by the outputSchema below: started/resumed runs deliver their result back
  * into the conversation later; only a synchronous (background: false) call
  * can include `result` and the run's aggregate `tokenUsage`.
  */
@@ -49,10 +51,9 @@ const workflowOutputSchema = Type.Object({
 });
 
 /**
- * Attach structuredContent outside the result literals: the floor pi types do
- * not declare the field (added upstream with outputSchema), so a literal
- * property would fail the excess-property check. The model-facing `content`
- * is untouched — only tool-chaining callers (codemode) read this.
+ * Attach structuredContent for codemode tool chaining. The model-facing
+ * `content` is untouched; codemode callers can read the machine-readable
+ * result instead of parsing the prose.
  */
 function withStructuredContent<T extends object>(result: T, structuredContent: unknown): T {
   return Object.assign(result, { structuredContent });
@@ -62,7 +63,7 @@ const workflowToolSchema = Type.Object({
   script: Type.Optional(
     Type.String({
       description: [
-        "Raw JavaScript workflow script, with no Markdown fences. Required unless `name` is given.",
+        "Raw JavaScript workflow script, with no Markdown fences. Or use `scriptPath` / `name`.",
         "First statement: export const meta = { name: 'short_snake_case', description: 'non-empty description' }. Add phases: [{ title: 'Phase' }] only when the workflow has named phases, and declare only phases it will use. With multiple phases, call phase('Exact Title') before each phase's work or set `phase` in the agent options.",
         "Use `await workflow(savedName, childArgs)` to run a saved workflow inline; nesting is limited to one level and shares the parent run's concurrency, agent, and token limits.",
         "Optional quality helpers include verify(), judgePanel(), loopUntilDry(), and completenessCheck().",
@@ -75,10 +76,16 @@ const workflowToolSchema = Type.Object({
       ].join(" "),
     }),
   ),
+  scriptPath: Type.Optional(
+    Type.String({
+      description:
+        "Local UTF-8 script file instead of `script` or `name`. Relative to project cwd; read once and persisted for resume. 1 MiB max.",
+    }),
+  ),
   name: Type.Optional(
     Type.String({
       description:
-        "Run a saved or built-in workflow by name instead of `script`; its args go in `args`. " +
+        "Run a saved or built-in workflow by name instead of `script` or `scriptPath`; its args go in `args`. " +
         `Built-ins: ${BUILTIN_WORKFLOW_NAMES.join(", ")} — see the workflow-patterns skill for each one's args. ` +
         "A same-named saved workflow wins. Not combinable with resumeFromRunId.",
     }),
@@ -100,6 +107,14 @@ const workflowToolSchema = Type.Object({
     Type.Unsafe<Record<string, unknown>>({
       type: "object",
       description: "Optional JSON value exposed to the workflow script as global `args`.",
+    }),
+  ),
+  argFiles: Type.Optional(
+    Type.Unsafe<Record<string, string>>({
+      type: "object",
+      additionalProperties: { type: "string" },
+      description:
+        "Map argument names to UTF-8 paths (e.g. { diff: '/tmp/pr.diff' }). Relative to project cwd; read once into `args` and persisted for resume. Do not pass those keys inline. 1 MiB per file.",
     }),
   ),
   background: Type.Optional(
@@ -157,8 +172,10 @@ const workflowToolSchema = Type.Object({
 
 export type WorkflowToolInput = {
   script?: string;
+  scriptPath?: string;
   name?: string;
   args?: Record<string, unknown>;
+  argFiles?: Record<string, string>;
   background?: boolean;
   maxAgents?: number;
   concurrency?: number;
@@ -233,20 +250,23 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       return [WORKFLOW_GATE_GUIDELINE];
     },
     parameters: workflowToolSchema,
-    // Codemode (pi >= 0.99, including the 1.x line) resolves a called tool to
-    // its structuredContent when the declaration carries an outputSchema;
-    // tools without one resolve to prose text. The provider-visible
-    // declaration picks only name/description/parameters, so this costs no
-    // prompt bytes, and hosts without the feature ignore the field. The floor
-    // pi types predate it — spread bypasses the excess-property check.
-    ...{ outputSchema: workflowOutputSchema },
+    // Codemode resolves a called tool to its structuredContent when the
+    // declaration carries an outputSchema; tools without one resolve to prose
+    // text. The provider-visible declaration picks only
+    // name/description/parameters, so this costs no prompt bytes.
+    outputSchema: workflowOutputSchema,
     prepareArguments(args) {
       return normalizeWorkflowToolArgs(args);
     },
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
+      // Keep execution safe when called directly by an embedder or test that
+      // bypasses the SDK's prepareArguments hook.
+      const params = normalizeWorkflowToolArgs(rawParams);
+      const cwd = getCwd();
+      const args = resolveFileArguments(params.args, params.argFiles, cwd);
+      const fileScript = params.scriptPath ? readWorkflowInputFile(params.scriptPath, cwd, "scriptPath") : undefined;
       const manager = getManager();
       const storage = getStorage();
-      const cwd = getCwd();
       // `name` resolves through the same registry the built-in slash commands
       // and saved-workflow commands use (see builtin-workflows.ts /
       // workflow-saved.ts): a project/user saved workflow of that name wins on
@@ -263,7 +283,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
             "workflow: `name` cannot be combined with `resumeFromRunId` — resume with an edited `script` instead.",
           );
         }
-        const resolved = resolveWorkflowInvocation(params.name, params.args, { storage, cwd });
+        const resolved = resolveWorkflowInvocation(params.name, args, { storage, cwd });
         if (!resolved) {
           throw new Error(
             `workflow: no saved or built-in workflow named "${params.name}". Built-in names: ${BUILTIN_WORKFLOW_NAMES.join(", ")}.`,
@@ -273,8 +293,9 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
         invocationTools = resolved.tools;
         invocationToolset = resolved.toolset;
       } else {
-        if (!params.script) throw new Error("workflow requires either `script` or `name`");
-        script = normalizeWorkflowScript(params.script);
+        const source = fileScript ?? params.script;
+        if (!source) throw new Error("workflow requires `script`, `scriptPath`, or `name`");
+        script = normalizeWorkflowScript(source);
       }
       const parsed = parseWorkflowScript(script);
 
@@ -290,7 +311,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
         const runId = params.resumeFromRunId;
         const resumeOptions = {
           script,
-          args: params.args,
+          args,
           // Explicit raise only — resume keeps the start-time cap unless the
           // caller passes a higher maxAgents (see WorkflowManager.resume, #146).
           maxAgents: params.maxAgents,
@@ -341,7 +362,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
       // conversation when the run finishes (see installResultDelivery). Only an
       // explicit `background: false` blocks for the result inline.
       if (params.background ?? true) {
-        const { runId } = manager.startInBackground(script, params.args, {
+        const { runId } = manager.startInBackground(script, args, {
           maxAgents: params.maxAgents,
           concurrency: params.concurrency,
           agentRetries: params.agentRetries,
@@ -387,7 +408,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
 
       let result: WorkflowRunResult;
       try {
-        result = await manager.runSync(script, params.args, {
+        result = await manager.runSync(script, args, {
           maxAgents: params.maxAgents,
           concurrency: params.concurrency,
           agentRetries: params.agentRetries,
@@ -615,10 +636,70 @@ export function resumeFailureText(manager: WorkflowManager, runId: string, reque
   return `Cannot resume workflow run "${runId}": it is not currently resumable (it may be busy under another process). Try again shortly, or start a new run.`;
 }
 
+const MAX_WORKFLOW_INPUT_FILE_BYTES = 1024 * 1024;
+
+function readWorkflowInputFile(path: string, cwd: string, label: string): string {
+  if (!path.trim()) throw new Error(`workflow ${label} must be a nonempty path`);
+  const resolved = isAbsolute(path) ? path : resolve(cwd, path);
+  try {
+    const stat = statSync(resolved);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    if (stat.size > MAX_WORKFLOW_INPUT_FILE_BYTES) throw new Error("exceeds 1 MiB limit");
+    const bytes = readFileSync(resolved);
+    if (bytes.length > MAX_WORKFLOW_INPUT_FILE_BYTES) throw new Error("exceeds 1 MiB limit");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    throw new Error(
+      `workflow ${label} could not read ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function resolveFileArguments(
+  args: Record<string, unknown> | undefined,
+  argFiles: Record<string, string> | undefined,
+  cwd: string,
+): Record<string, unknown> | undefined {
+  if (argFiles === undefined) return args;
+  if (!argFiles || typeof argFiles !== "object" || Array.isArray(argFiles)) {
+    throw new Error("workflow argFiles must be an object mapping argument names to paths");
+  }
+  if (Object.keys(argFiles).length === 0) return args;
+  const resolved = Object.fromEntries(Object.entries(args ?? {}));
+  for (const [key, path] of Object.entries(argFiles)) {
+    if (!key.trim() || typeof path !== "string")
+      throw new Error("workflow argFiles requires nonempty keys and string paths");
+    if (Object.hasOwn(resolved, key)) throw new Error(`workflow argument ${key} cannot be both inline and file-backed`);
+    Object.defineProperty(resolved, key, {
+      value: readWorkflowInputFile(path, cwd, `argFiles.${key}`),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return resolved;
+}
+
 function normalizeWorkflowToolArgs(args: unknown): WorkflowToolInput {
   if (!args || typeof args !== "object")
-    throw new Error("workflow requires an object argument with a `script` string or a `name`");
+    throw new Error("workflow requires an object argument with `script`, `scriptPath`, or `name`");
   const value = args as Record<string, unknown>;
+  if (value.args !== undefined && (!value.args || typeof value.args !== "object" || Array.isArray(value.args))) {
+    throw new Error("workflow's `args` must be a JSON object");
+  }
+  if (value.scriptPath !== undefined && (typeof value.scriptPath !== "string" || !value.scriptPath.trim())) {
+    throw new Error("workflow's `scriptPath` must be a nonempty string");
+  }
+  if (value.scriptPath !== undefined && (value.script !== undefined || value.name !== undefined)) {
+    throw new Error("workflow's `scriptPath` cannot be combined with `script` or `name`");
+  }
+  if (
+    value.argFiles !== undefined &&
+    (!value.argFiles || typeof value.argFiles !== "object" || Array.isArray(value.argFiles))
+  ) {
+    throw new Error("workflow's `argFiles` must be an object mapping argument names to paths");
+  }
+  if (typeof value.scriptPath === "string") return value as WorkflowToolInput;
   // `name` resolves a saved/built-in workflow at execute() time, so `script` is
   // optional here — but if `script` is present at all it must still be a
   // string (same requirement as the script-only path below), so a caller
@@ -634,7 +715,8 @@ function normalizeWorkflowToolArgs(args: unknown): WorkflowToolInput {
       script: typeof value.script === "string" ? normalizeWorkflowScript(value.script) : undefined,
     } as WorkflowToolInput;
   }
-  if (typeof value.script !== "string") throw new Error("workflow requires either `script` or `name` to be a string");
+  if (typeof value.script !== "string")
+    throw new Error("workflow requires `script`, `scriptPath`, or `name` to be a string");
   return { ...value, script: normalizeWorkflowScript(value.script) } as WorkflowToolInput;
 }
 

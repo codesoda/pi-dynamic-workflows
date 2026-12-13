@@ -457,9 +457,9 @@ describe("installResultDelivery", () => {
   /**
    * Drive the armed AgentSession.sendCustomMessage capture patch with a fake
    * `this` to exercise the steal filter. The patched forward runs the REAL
-   * sendCustomMessage, so an untriggered call is used: the non-trigger branch
-   * only needs `agent.state.messages` and `sessionManager.appendCustomMessageEntry`,
-   * both provided below — avoiding `_runAgentPrompt`'s internal fields.
+   * sendCustomMessage, so an untriggered call is used. SDK 1.5.0 appends to
+   * the session tree and refreshes the finalized projection; use real in-memory
+   * storage for those operations without adding identity/persistence methods.
    */
   function invokePatchedSendCustomMessage(
     session: object,
@@ -489,52 +489,25 @@ describe("installResultDelivery", () => {
     if (!Object.hasOwn(session, "agent")) {
       Object.assign(session, { agent: { state: { messages: [] } } });
     }
-    if (!Object.hasOwn(session, "sessionManager")) {
-      Object.assign(session, {
-        sessionManager: {
-          appendCustomMessageEntry: () => "",
-          getEntries: () => entries,
-          getBranch: () => history.branch,
-          getSessionFile: () => history.sessionFile,
-          // Pi 1.0 rebuilds agent.state.messages in _appendCustomMessage via
-          // SessionManager.buildSessionProjection(); the fake host holds no
-          // entries, so project an empty session (fresh object per call —
-          // agent.state.messages aliases the returned array).
-          buildSessionProjection: () => ({ entries: [], messages: [], thinkingLevel: "medium", model: null }),
-        },
-      });
-    } else {
-      const sm = (session as { sessionManager?: Record<string, unknown> }).sessionManager;
-      if (!sm || !("appendCustomMessageEntry" in sm)) {
-        // Never inherit a host-shaped sessionManager from the real prototype: a
-        // fake session must carry exactly the fields the untriggered forward
-        // touches, and never the real session's identity (T2). MERGE the
-        // appendCustomMessageEntry onto the test-provided sessionManager so we
-        // do not destroy its persist/getSessionId/isPersisted shape (T6).
-        Object.assign(sm ?? (session as { sessionManager: Record<string, unknown> }).sessionManager, {
-          appendCustomMessageEntry: () => "",
-        });
-      }
-      if (!sm || !("getEntries" in sm)) {
-        Object.assign(sm ?? (session as { sessionManager: Record<string, unknown> }).sessionManager, {
-          getEntries: () => entries,
-        });
-      }
-      if (!sm || !("getBranch" in sm)) {
-        Object.assign(sm ?? (session as { sessionManager: Record<string, unknown> }).sessionManager, {
-          getBranch: () => history.branch,
-        });
-      }
-      if (!sm || !("getSessionFile" in sm)) {
-        Object.assign(sm ?? (session as { sessionManager: Record<string, unknown> }).sessionManager, {
-          getSessionFile: () => history.sessionFile,
-        });
-      }
-      if (!sm || !("buildSessionProjection" in sm)) {
-        Object.assign(sm ?? (session as { sessionManager: Record<string, unknown> }).sessionManager, {
-          buildSessionProjection: () => ({ entries: [], messages: [], thinkingLevel: "medium", model: null }),
-        });
-      }
+    const storage = SessionManager.inMemory();
+    if (!Object.hasOwn(session, "sessionManager")) fixture.sessionManager = {};
+    const sm = fixture.sessionManager;
+    assert.ok(sm, "fake session must own its session manager");
+    // Keep the test's exact identity and persistence shape (T2/T6), including
+    // absent isPersisted on isSessionOnDisk-only hosts. Bind storage operations
+    // rather than inheriting all of SessionManager's host-detection methods.
+    const defaults = {
+      appendCustomMessageEntry: storage.appendCustomMessageEntry.bind(storage),
+      buildSessionProjection: storage.buildSessionProjection.bind(storage),
+      getEntries: () => entries,
+      getBranch: () => history.branch,
+      getSessionFile: () => history.sessionFile,
+    };
+    for (const [key, value] of Object.entries(defaults)) {
+      if (!(key in sm)) sm[key] = value;
+    }
+    if (!Object.hasOwn(session, "_entryIdsByMessage")) {
+      Object.assign(session, { _entryIdsByMessage: new WeakMap() });
     }
     if (!Object.hasOwn(session, "_emit")) {
       Object.assign(session, { _emit: () => {} });
@@ -594,7 +567,7 @@ describe("installResultDelivery", () => {
       if (s._followUpMessages == null) s._followUpMessages = [];
       if (s._emit == null) s._emit = () => {};
       // Streaming route: the real sendCustomMessage queues via agent.followUp
-      // (never _runAgentPrompt) when isStreaming — avoids the prompt internals
+      // (never _startRun) when isStreaming — avoids the prompt internals
       // while still exercising the live-receiver forward.
       if (s._isAgentRunActive == null) s._isAgentRunActive = true;
       return send.call(this, msg, opts);

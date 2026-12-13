@@ -522,6 +522,12 @@ export interface AgentOptions<TSchemaDef extends TSchema | undefined = TSchema |
   /** Pi thinking level. Used when `model` has no `:thinking` suffix. */
   thinking?: import("./model-spec.js").ModelThinkingLevel;
   /**
+   * Per-child Fast preference for an opted-in provider middleware such as pi-fast-mode.
+   * Overrides `fast` in an agentType definition; it never changes the model.
+   * Unavailable Fast tiers are handled by the middleware, not this runtime.
+   */
+  fast?: boolean | "fast" | "off" | "ultrafast";
+  /**
    * Coarse model tier ("small" | "medium" | "big"), resolved from the user's
    * model-tiers config (see /workflows-models). An explicit `model` takes
    * precedence; a tier takes precedence over the phase model. When the tier has
@@ -1085,6 +1091,20 @@ export async function runWorkflow<T = unknown>(
   const agentImpl = async (prompt: string, agentOptions: AgentOptions = {}) => {
     throwIfAborted();
     validateThinkingLevel(agentOptions.thinking);
+    if (
+      agentOptions.fast !== undefined &&
+      agentOptions.fast !== true &&
+      agentOptions.fast !== false &&
+      agentOptions.fast !== "fast" &&
+      agentOptions.fast !== "off" &&
+      agentOptions.fast !== "ultrafast"
+    ) {
+      throw new WorkflowError(
+        'agent fast must be true, false, "fast", "off", or "ultrafast"',
+        WorkflowErrorCode.SCRIPT_VALIDATION_ERROR,
+        { recoverable: false },
+      );
+    }
 
     // Resolve the definition and validate cwd before reserving a logical agent
     // slot. Invalid local configuration must not perturb the run's capacity or
@@ -1391,6 +1411,11 @@ export async function runWorkflow<T = unknown>(
               schema: agentOptions.schema,
               signal: agentController.signal,
               instructions: buildAgentInstructions(assignedPhase, agentOptions, agentDef, resolvedIsolation),
+              agentType: agentDef?.name,
+              launchMetadata:
+                agentOptions.fast === undefined
+                  ? agentDef?.launchMetadata
+                  : { ...agentDef?.launchMetadata, fast: agentOptions.fast },
               model: modelSpec,
               thinking: agentOptions.thinking ?? agentDef?.thinking,
               tier: agentOptions.tier,
@@ -2820,6 +2845,7 @@ function hashAgentCall(
     model: model ?? null,
     tier: options.tier ?? null,
     ...(options.thinking ? { thinking: options.thinking } : {}),
+    ...(options.fast !== undefined ? { fast: options.fast } : {}),
     phase: phase ?? null,
     agentType: options.agentType ?? null,
     ...(options.thread ? { thread: options.thread } : {}),

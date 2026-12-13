@@ -18,7 +18,8 @@
  *
  * Bound today: `tools` (allowlist), `disallowedTools` (denylist), `model`,
  * `thinking`, and the markdown body (`prompt`). Parsed-but-ignored for now
- * (documented): `mcp`, `skills`, `background`.
+ * (documented): `mcp`, `skills`, `background`. Other frontmatter fields pass
+ * through as opaque launch metadata for child-session extensions.
  * Wired: `isolation` ("worktree") → createWorktree() in workflow.ts.
  */
 
@@ -26,6 +27,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { type AgentLaunchMetadata, collectAgentLaunchMetadata } from "./agent-launch-context.js";
 import { AGENTS_DIR } from "./config.js";
 import { isThinkingLevel, type ModelThinkingLevel } from "./model-spec.js";
 
@@ -44,6 +46,8 @@ export interface AgentDefinition {
   thinking?: ModelThinkingLevel;
   /** Isolation mode. When "worktree", agents using this type run in a git worktree. */
   isolation?: "worktree";
+  /** Unrecognized frontmatter fields forwarded opaquely to extensions in the child session. */
+  launchMetadata?: AgentLaunchMetadata;
   /** Markdown body, prepended to the subagent's task as role guidance. */
   prompt: string;
   /** Where the definition was loaded from (project wins over user). */
@@ -70,6 +74,20 @@ function toStringArray(value: unknown): string[] | undefined {
   }
   return undefined;
 }
+
+const AGENT_DEFINITION_FIELDS = new Set([
+  "name",
+  "description",
+  "tools",
+  "disallowedTools",
+  "model",
+  "thinking",
+  "isolation",
+  // Reserved/documented fields that this runtime currently ignores.
+  "mcp",
+  "skills",
+  "background",
+]);
 
 function toThinkingLevel(value: unknown): ModelThinkingLevel | undefined {
   if (typeof value !== "string") return undefined;
@@ -108,6 +126,7 @@ export function parseAgentDefinition(
     thinking: toThinkingLevel(fm.thinking),
     isolation:
       typeof fm.isolation === "string" && fm.isolation.toLowerCase().trim() === "worktree" ? "worktree" : undefined,
+    launchMetadata: collectAgentLaunchMetadata(fm, AGENT_DEFINITION_FIELDS),
     prompt,
     source,
   };
@@ -223,6 +242,7 @@ export function agentDefinitionKey(def: AgentDefinition | undefined): string | n
     model: def.model ?? null,
     ...(def.thinking !== undefined ? { thinking: def.thinking } : {}),
     isolation: def.isolation ?? null,
+    ...(def.launchMetadata !== undefined ? { launchMetadata: def.launchMetadata } : {}),
     prompt: def.prompt,
   });
 }

@@ -18,6 +18,7 @@ Every exact fact below is projected from the installed extension's capability co
 - `schema`: plain JSON Schema (optional)
 - `model`: string (optional; highest-priority exact model selector)
 - `thinking`: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" (optional; call-site value overrides agentType thinking; selected model suffix takes precedence; invalid values fail before dispatch)
+- `fast`: boolean | "fast" | "off" | "ultrafast" (optional; call-site value overrides agentType frontmatter; requires an opted-in child middleware to affect provider requests; invalid values fail before dispatch; unsupported provider/model tiers are handled by the middleware)
 - `tier`: string (optional; configured route name; dynamic reference: model-routes)
 - `isolation`: "worktree" | false (optional)
 - `keepWorktree`: boolean (optional; default: true)
@@ -249,7 +250,16 @@ Every exact fact below is projected from the installed extension's capability co
 - Classification: `workflow-tool-input`
 - Support: `supported`
 - Signature: `script?: string`
-- Constraint: required raw JavaScript workflow source unless `name` is given
+- Constraint: required raw JavaScript workflow source unless `scriptPath` or `name` is given
+
+<a id="tool-input-scriptpath"></a>
+## scriptPath
+
+- Classification: `workflow-tool-input`
+- Support: `supported`
+- Signature: `scriptPath?: string`
+- Constraint: local UTF-8 source file, mutually exclusive with script and name; read once before run and persisted for resume
+- Constraint: relative paths resolve from the project cwd; regular files only, at most 1 MiB
 
 <a id="tool-input-name"></a>
 ## name
@@ -265,7 +275,18 @@ Every exact fact below is projected from the installed extension's capability co
 
 - Classification: `workflow-tool-input`
 - Support: `supported`
-- Signature: `args?: unknown`
+- Signature: `args?: Record<string, unknown>`
+- Constraint: on resume, any supplied args replace the persisted argument value; omitting args preserves it
+
+<a id="tool-input-argfiles"></a>
+## argFiles
+
+- Classification: `workflow-tool-input`
+- Support: `supported`
+- Signature: `argFiles?: Record<string, string>`
+- Constraint: map argument names to UTF-8 local files, read once before launch and persisted as argument values for resume
+- Constraint: on resume, a nonempty map contributes to the complete replacement args value, not a merge; empty argFiles with omitted args preserves persisted arguments
+- Constraint: cannot supply the same argument inline; relative paths resolve from the project cwd; regular files only, at most 1 MiB each
 
 <a id="tool-input-background"></a>
 ## background

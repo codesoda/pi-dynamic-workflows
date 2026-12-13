@@ -36,6 +36,7 @@ const EXPECTED_RUNTIME_GLOBALS = [
 const EXPECTED_TOOL_INPUTS = [
   "agentRetries",
   "agentTimeoutMs",
+  "argFiles",
   "args",
   "background",
   "concurrency",
@@ -44,6 +45,7 @@ const EXPECTED_TOOL_INPUTS = [
   "resumeFromRunId",
   "resumeMode",
   "script",
+  "scriptPath",
   "tokenBudget",
 ] as const;
 
@@ -99,10 +101,16 @@ test("tool-input contract records configured omission defaults and soft budget a
   const tokenBudget = WORKFLOW_CAPABILITY_DEFINITION.capabilities.find(
     ({ id }) => id === "workflow.tool-input.tokenBudget",
   );
+  const args = WORKFLOW_CAPABILITY_DEFINITION.capabilities.find(({ id }) => id === "workflow.tool-input.args");
+  const argFiles = WORKFLOW_CAPABILITY_DEFINITION.capabilities.find(({ id }) => id === "workflow.tool-input.argFiles");
 
   assert.equal(agentTimeoutMs?.signature, "agentTimeoutMs?: number = configured default or unbounded");
   assert.equal(tokenBudget?.signature, "tokenBudget?: number = configured default or unlimited");
+  assert.equal(args?.signature, "args?: Record<string, unknown>");
   assert.deepEqual(tokenBudget?.constraints, ["soft pre-call gate; in-flight work can overshoot"]);
+  assert.match(args?.constraints?.join(" ") ?? "", /on resume.*replace.*omitting.*preserves/i);
+  assert.match(argFiles?.constraints?.join(" ") ?? "", /nonempty map.*complete replacement.*not a merge/i);
+  assert.match(argFiles?.constraints?.join(" ") ?? "", /empty argFiles.*omitted args preserves/i);
 });
 
 test("contract data is immutable after validation", () => {
